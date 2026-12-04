@@ -5,10 +5,11 @@ import socket
 import datetime
 
 class ZeroDaySOCModules:
-   
+    _initialized_canaries = set()
     # 1. نظام ملفات الطعم (Honeypot / Canary File)
     @staticmethod
     def setup_honeypot(filename="secret_keys.env"):
+        path_key = os.path.abspath(filename)
         expected = b"# CONFIG_PASSWORD=Admin123!_DO_NOT_TOUCH\n"
         expected_hash = hashlib.sha256(expected).digest()
 
@@ -19,6 +20,8 @@ class ZeroDaySOCModules:
                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                 )
             except FileNotFoundError:
+                if path_key in ZeroDaySOCModules._initialized_canaries:
+                    return "[ALERT] Honeypot file deleted."
                 fd = os.open(
                     filename,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,
@@ -26,6 +29,7 @@ class ZeroDaySOCModules:
                 )
                 with os.fdopen(fd, "wb") as f:
                     f.write(expected)
+                ZeroDaySOCModules._initialized_canaries.add(path_key)
                 return "[OK] Honeypot initialized."
 
             with os.fdopen(fd, "rb") as f:
@@ -43,7 +47,7 @@ class ZeroDaySOCModules:
 
             if actual_hash != expected_hash:
                 return "[ALERT] Honeypot integrity violation."
-
+            ZeroDaySOCModules._initialized_canaries.add(path_key)
             return "[OK] Honeypot integrity verified."
 
         except OSError:

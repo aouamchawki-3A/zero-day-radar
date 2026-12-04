@@ -30,6 +30,14 @@ class TestHoneypot(unittest.TestCase):
         self.path.write_text("TAMPERED")
         self.assertIn("[ALERT]", self.check(str(self.path)))
 
+    def test_deletion(self):
+        self.assertIn("[OK]", self.check(str(self.path)))
+        self.path.unlink()
+        self.assertEqual(
+            self.check(str(self.path)),
+            "[ALERT] Honeypot file deleted."
+        )
+        self.assertFalse(self.path.exists())
 
 if __name__ == "__main__":
     unittest.main() 
