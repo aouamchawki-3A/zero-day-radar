@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from soc_modules import ZeroDaySOCModules
+from alert_deduplicator import AlertDeduplicator
 
 class ZeroDayRadarGUI:
     def __init__(self, root):
@@ -98,6 +99,25 @@ class ZeroDayRadarGUI:
                     ))
         except Exception as e:
             print(f"Error loading cache: {e}")
+    def notify_new_alerts(self, honeypot, logs):
+        if not hasattr(self, "alert_deduplicator"):
+            self.alert_deduplicator = AlertDeduplicator()
+
+        alerts = []
+
+        if "ALERT" in honeypot:
+            alerts.append(honeypot)
+
+        if "WARNING" in logs:
+            alerts.append("AUTH_LOG_WARNING")
+
+        new_alerts = self.alert_deduplicator.update(alerts)
+
+        if new_alerts:
+            messagebox.showwarning(
+                "SECURITY ALERT!",
+                "\n".join(sorted(new_alerts))
+            )
            
     def run_full_scan(self):
         try:
@@ -118,7 +138,6 @@ class ZeroDayRadarGUI:
             is_threat = "ALERT" in honeypot_status or "WARNING" in auth_logs
             if is_threat:
                 self.near_text.config(bg="#7f1d1d", fg="#fca5a5")
-                messagebox.showwarning("SECURITY ALERT!", "⚠️ Suspicious activity detected locally!")
             else:
                 self.near_text.config(bg="#0f172a", fg="#38ef7d")
            
@@ -128,7 +147,7 @@ class ZeroDayRadarGUI:
             self.near_text.insert(tk.END, f"• Honeypot Status : {honeypot_status}\n")
             self.near_text.insert(tk.END, f"• Local Open Ports: {', '.join(ports)}\n")
             self.near_text.insert(tk.END, f"• Auth Log Status : {auth_logs}\n")
-           
+            self.notify_new_alerts(honeypot_status, auth_logs)
         except Exception as e:
             messagebox.showerror("Error", f"Scan failed: {e}")
 
@@ -173,6 +192,7 @@ class ZeroDayRadarGUI:
         self.near_text.insert(tk.END, f"• Ports    : {', '.join(ports)}\n")
         self.near_text.insert(tk.END, f"• Logs     : {logs}\n")
         self.near_text.insert(tk.END, f"---------------------------------------------\n")
+        self.notify_new_alerts(honeypot, logs)
 
 if __name__ == "__main__":
     root = tk.Tk()
