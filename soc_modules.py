@@ -1,3 +1,5 @@
+import stat
+import hashlib
 import os
 import socket
 import datetime
@@ -7,19 +9,45 @@ class ZeroDaySOCModules:
     # 1. نظام ملفات الطعم (Honeypot / Canary File)
     @staticmethod
     def setup_honeypot(filename="secret_keys.env"):
-        """إنشاء ملف طعم وهمي ومراقبة ما إذا تم فتحه أو تعديله"""
-        if not os.path.exists(filename):
-            with open(filename, "w", encoding="utf-8") as f:
-                f.write("# CONFIG_PASSWORD=Admin123!_DO_NOT_TOUCH\n")
-            print(f"[+] Honeypot canary file created: {filename}")
-        else:
-            # التحقق من وقت التعديل الأخير كمؤشر حركة مريبة
-            mod_time = os.path.getmtime(filename)
-            current_time = datetime.datetime.now().timestamp()
-            # إذا تم تعديل الملف حديثاً (خلال آخر دقيقة مثلاً)
-            if (current_time - mod_time) < 60:
-                return f"[ALERT 🚨] Unauthorized access/modification detected on honeypot file: {filename}!"
-        return "[OK] Honeypot secure. No unauthorized interaction."
+        expected = b"# CONFIG_PASSWORD=Admin123!_DO_NOT_TOUCH\n"
+        expected_hash = hashlib.sha256(expected).digest()
+
+        try:
+            try:
+                fd = os.open(
+                    filename,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                )
+            except FileNotFoundError:
+                fd = os.open(
+                    filename,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600
+                )
+                with os.fdopen(fd, "wb") as f:
+                    f.write(expected)
+                return "[OK] Honeypot initialized."
+
+            with os.fdopen(fd, "rb") as f:
+                info = os.fstat(f.fileno())
+
+                if not stat.S_ISREG(info.st_mode):
+                    return "[ALERT] Invalid honeypot file type."
+
+                if stat.S_IMODE(info.st_mode) != 0o600:
+                    return "[ALERT] Honeypot permissions changed."
+
+                actual_hash = hashlib.sha256(
+                    f.read(len(expected) + 1)
+                ).digest()
+
+            if actual_hash != expected_hash:
+                return "[ALERT] Honeypot integrity violation."
+
+            return "[OK] Honeypot integrity verified."
+
+        except OSError:
+            return "[ALERT] Honeypot file access error."
 
     # 2. فحص المنافذ السريع (Port Scanner)
     @staticmethod
