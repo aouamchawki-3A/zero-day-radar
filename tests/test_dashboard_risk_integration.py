@@ -100,3 +100,67 @@ def test_critical_event():
     assert dashboard.total_events == 1
     assert dashboard.high_alerts == 1
     assert dashboard.log.call_args.args[1] == "HIGH"
+def test_python_honeypot_integration(monkeypatch):
+    from queue import Queue
+    from threading import Event
+
+    dashboard = create_dashboard()
+    dashboard.event_queue = Queue()
+
+    event = {
+        "source": "python_honeypot",
+        "event": "delete",
+        "level": "HIGH",
+        "detail": "/tmp/test_canary.env",
+        "rule": "honeypot_integrity"
+    }
+
+    def fake_monitor(path, stop, emit):
+        emit(event)
+
+    monkeypatch.setattr(
+        "dashboard.monitor_honeypot",
+        fake_monitor
+    )
+
+    dashboard.run_honeypot(
+        "/tmp/test_canary.env", Event()
+    )
+
+    kind, payload = dashboard.event_queue.get_nowait()
+
+    assert kind == "output"
+    assert json.loads(payload) == event
+
+    dashboard.process_output(payload)
+
+    assert dashboard.total_events == 1
+    assert dashboard.high_alerts == 1
+    dashboard.update_kpi.assert_called_once()
+
+def test_honeypot_monitor_failure(monkeypatch):
+    from queue import Queue
+    from threading import Event
+
+    dashboard = create_dashboard()
+    dashboard.event_queue = Queue()
+
+    def failing_monitor(*args):
+        raise RuntimeError("Sensor failure")
+
+    monkeypatch.setattr(
+        "dashboard.monitor_honeypot",
+        failing_monitor
+    )
+
+    dashboard.run_honeypot(
+        "/tmp/test_canary.env", Event()
+    )
+
+    kind, payload = dashboard.event_queue.get_nowait()
+    event = json.loads(payload)
+
+    assert kind == "output"
+    assert event["source"] == "python_honeypot"
+    assert event["event"] == "monitor_error"
+    assert event["level"] == "MEDIUM"

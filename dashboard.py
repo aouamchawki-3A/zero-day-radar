@@ -10,7 +10,7 @@ from pathlib import Path
 from datetime import datetime
 from python.risk_engine import RiskEngine
 from python.event_normalizer import normalize_event
-
+from honeypot_monitor import monitor_honeypot
 
 class LiveSOCDashboard:
     def __init__(self, root):
@@ -431,6 +431,24 @@ class LiveSOCDashboard:
             target=self.run_core,
             daemon=True
         ).start()
+    def run_honeypot(self, path, stop_event):
+        def emit(event):
+            self.event_queue.put(
+                ("output", json.dumps(event))
+            )
+
+        try:
+            monitor_honeypot(path, stop_event, emit)
+
+        except Exception:
+            if not stop_event.is_set():
+                emit({
+                    "source": "python_honeypot",
+                    "event": "monitor_error",
+                    "level": "MEDIUM",
+                    "detail": os.path.abspath(path),
+                    "rule": "honeypot_integrity"
+                })
 
     def run_core(self):
         process = None
