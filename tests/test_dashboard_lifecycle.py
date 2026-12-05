@@ -12,6 +12,9 @@ def create_dashboard():
     app.stop_event = threading.Event()
     app.core_path = "/tmp/test_radar_core"
     app.event_queue = Mock()
+    app.core_thread = None
+    app.honeypot_thread = None
+    app.honeypot_stop_event = threading.Event()
     return app
 
 
@@ -153,3 +156,58 @@ def test_core_force_kill():
     app.event_queue.put.assert_called_with(
         ("error", "Read failed")
     )
+def test_active_thread_blocks_restart():
+    for name in ("core_thread", "honeypot_thread"):
+        app = create_dashboard()
+        app.is_running = False
+        app.log = Mock()
+
+        worker = Mock()
+        worker.is_alive.return_value = True
+        setattr(app, name, worker)
+
+        with patch("dashboard.threading.Thread") as new_worker:
+            app.start_monitoring()
+
+        new_worker.assert_not_called()
+        app.log.assert_called_once_with(
+            "Previous monitoring thread is still active.",
+            "ERROR"
+        )
+
+        assert app.is_running is False
+
+
+def test_stop_honeypot_signal():
+    app = create_dashboard()
+    app.is_running = True
+    app.log = Mock()
+    app.btn_stop = Mock()
+
+    app.stop_monitoring()
+
+    assert app.honeypot_stop_event.is_set()
+    assert app.stop_event.is_set()
+
+
+def test_close_honeypot_signal():
+    app = create_dashboard()
+    app.root = Mock()
+
+    app.on_close()
+
+    assert app.honeypot_stop_event.is_set()
+    assert app.stop_event.is_set()
+    app.root.destroy.assert_called_once()
+
+
+def test_core_failure_stops_honeypot():
+    app = create_dashboard()
+
+    with patch(
+        "dashboard.subprocess.Popen",
+        side_effect=OSError("Startup failed")
+    ):
+        app.run_core()
+
+    assert app.honeypot_stop_event.is_set()

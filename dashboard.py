@@ -32,6 +32,9 @@ class LiveSOCDashboard:
         self.process = None
         self.process_lock = threading.Lock()
 
+        self.core_thread = None
+        self.honeypot_thread = None
+        self.honeypot_stop_event = threading.Event()
         self.core_path = (
             Path(__file__).resolve().parent / "build" / "radar_core"
         )
@@ -390,6 +393,16 @@ class LiveSOCDashboard:
                 "ERROR"
             )
             return
+        for worker in (
+            self.core_thread,
+            self.honeypot_thread
+        ):
+            if worker is not None and worker.is_alive():
+                self.log(
+                    "Previous monitoring thread is still active.",
+                    "ERROR"
+                )
+                return
         if not self.core_path.is_file():
             self.log(
                 f"Core executable not found: {self.core_path}",
@@ -406,6 +419,7 @@ class LiveSOCDashboard:
             return
 
         self.stop_event.clear()
+        self.honeypot_stop_event.clear()
         self.risk_engine = RiskEngine()
         self.is_running = True
 
@@ -434,11 +448,12 @@ class LiveSOCDashboard:
             "Starting C++ monitoring engine...",
             "SUCCESS"
         )
-
-        threading.Thread(
+        self.core_thread = threading.Thread(
             target=self.run_core,
             daemon=True
-        ).start()
+        )
+        self.core_thread.start()
+
     def run_honeypot(self, path, stop_event):
         def emit(event):
             self.event_queue.put(
@@ -529,8 +544,9 @@ class LiveSOCDashboard:
                         "error",
                         f"{exc}; cleanup failed: {cleanup_error}"
                     )
-
         finally:
+            self.honeypot_stop_event.set()
+
             if process is not None and process.poll() is not None:
 
                 with self.process_lock:
@@ -538,6 +554,7 @@ class LiveSOCDashboard:
                         self.process = None
 
         self.event_queue.put(terminal_event)
+
     # --------------------------------------------------
     # Event processing
     # --------------------------------------------------
@@ -762,6 +779,7 @@ class LiveSOCDashboard:
     # --------------------------------------------------
 
     def stop_monitoring(self):
+        self.honeypot_stop_event.set()
         if not self.is_running:
             return
 
@@ -786,6 +804,7 @@ class LiveSOCDashboard:
         )
 
     def on_close(self):
+        self.honeypot_stop_event.set()
         self.stop_event.set()
 
         with self.process_lock:
