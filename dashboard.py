@@ -381,7 +381,15 @@ class LiveSOCDashboard:
     def start_monitoring(self):
         if self.is_running:
             return
+        with self.process_lock:
+            previous = self.process
 
+        if previous is not None and previous.poll() is None:
+            self.log(
+                "Previous engine is still running.",
+                "ERROR"
+            )
+            return
         if not self.core_path.is_file():
             self.log(
                 f"Core executable not found: {self.core_path}",
@@ -499,21 +507,37 @@ class LiveSOCDashboard:
                 process.kill()
                 return_code = process.wait()
 
-            self.event_queue.put(
-                ("exit", return_code)
-            )
+            terminal_event = ("exit", return_code)
 
         except Exception as exc:
-            self.event_queue.put(
-                ("error", str(exc))
-            )
+            terminal_event = ("error", str(exc))
+
+            if process is not None:
+                try:
+                    if process.poll() is None:
+                        process.terminate()
+
+                    try:
+                        process.wait(timeout=3)
+
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=3)
+
+                except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                    terminal_event = (
+                        "error",
+                        f"{exc}; cleanup failed: {cleanup_error}"
+                    )
 
         finally:
-            if process is not None:
+            if process is not None and process.poll() is not None:
+
                 with self.process_lock:
                     if self.process is process:
                         self.process = None
 
+        self.event_queue.put(terminal_event)
     # --------------------------------------------------
     # Event processing
     # --------------------------------------------------
