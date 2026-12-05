@@ -649,12 +649,20 @@ int main(int argc, char** argv) {
     const char* cp = std::getenv("RADAR_CONF_PATH");
     const bool explicitConf = cp && *cp;
     loadConfig(explicitConf ? cp : "radar.conf", explicitConf);
-    openLog(g_cfg.logFile);
 
     std::string target = "/tmp/decoy_passwords.txt";
     if (!g_cfg.decoyPath.empty()) target = g_cfg.decoyPath;
     if (const char* env = std::getenv("RADAR_MONITOR_PATH"); env && *env) target = env;
+    if (argc == 2 && std::string(argv[1]) == "--print-decoy-path") {
+        std::cout << target << std::endl;
+        return 0;
+    }
+    if (argc > 1 && argv[1][0] == '-') {
+        std::cerr << "Unknown option\n";
+        return 2;
+    }
     if (argc > 1 && argv[1][0] != '\0') target = argv[1];
 
+    openLog(g_cfg.logFile);
     return run(target);
 }
