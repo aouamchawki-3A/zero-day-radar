@@ -49,7 +49,14 @@ def normalize_event(data):
             return None
 
         entity = "file:" + detail
+    elif source == "python_honeypot":
+        if event not in (
+            "delete", "modify", "attrib",
+            "invalid_type", "monitor_error"
+        ):
+            return None
 
+        entity = "file:" + detail
     elif source == "listener" and event == "opened":
         match = re.fullmatch(r"tcp/([0-9]{1,5})", detail)
 
