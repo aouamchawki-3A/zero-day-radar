@@ -40,6 +40,7 @@ temp/
 !.env.example
 config_local.json
 secret_keys.env
+*.radar-state
 
 # Runtime Data
 vuln_cache.json
@@ -63,3 +64,10 @@ coverage/
 # Legacy compiled binaries
 /radar_core
 /core/radar_core
+
+# Local runtime configuration
+/radar.conf
+
+# Legacy compiled binaries
+/radar_engine
+/radar_gui
