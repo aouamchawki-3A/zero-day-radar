@@ -6,6 +6,8 @@
 #include <thread>
 #include <atomic>
 #include <cassert>
+#include <filesystem>
+#include <cstdlib>
 
 int main() {
 
@@ -65,78 +67,135 @@ int main() {
     // Test 5: EngineClient start and stop
     std::cout << "[*] Test 5: EngineClient\n";
     {
-        const std::string decoy = "/tmp/radar-test-decoy.txt";
+        char temp[] = "/tmp/radar-client-XXXXXX";
+
+        if (!mkdtemp(temp))
+            return 1;
+
+        const auto folder =
+            std::filesystem::path(temp);
+
+        const auto config = folder / "radar.conf";
+        const auto logfile = folder / "radar.log";
+
+        const std::string decoy =
+            (folder / "decoy.txt").string();
 
         {
-            std::ofstream f(decoy);
-            assert(f.is_open());
-            f << "test\n";
+            std::ofstream out(config);
+
+            out << "DECOY_PATH=" << decoy << '\n'
+                << "LOG_FILE="
+                << logfile.string() << '\n';
+
+            out.close();
+
+            if (!out)
+                return 1;
         }
+
+        const auto rules =
+            std::filesystem::absolute("rules.txt");
+
+        if (setenv("RADAR_CONF_PATH",
+                   config.c_str(), 1) != 0 ||
+            setenv("RADAR_RULES_PATH",
+                   rules.c_str(), 1) != 0 ||
+            unsetenv("RADAR_MONITOR_PATH") != 0)
+            return 1;
 
         std::atomic<int> count{0};
         EngineClient client;
 
-        bool ok = client.start(
-            "./build/radar_core",
-            decoy,
-            [&](const RadarEvent& ev) {
-                std::cout << "    event: "
-                          << ev.source << "/"
-                          << ev.event << " ["
-                          << ev.level << "]\n";
+        auto callback = [&](const RadarEvent& ev) {
+            if (ev.source == "decoy" &&
+                (ev.event == "open" ||
+                 ev.event == "access") &&
+                ev.level == "HIGH") {
 
                 ++count;
             }
+        };
+
+        auto waitForEvent = [&]() {
+            const auto deadline =
+                std::chrono::steady_clock::now() +
+                std::chrono::seconds(5);
+
+            while (count.load() == 0 &&
+                   client.isRunning() &&
+                   std::chrono::steady_clock::now()
+                       < deadline) {
+
+                {
+                    std::ifstream trigger(decoy);
+
+                    if (trigger) {
+                        std::string line;
+                        std::getline(trigger, line);
+                    }
+                }
+
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(50)
+                );
+            }
+
+            return count.load() > 0 &&
+                   client.isRunning();
+        };
+
+        bool ok = client.start(
+            "./build/radar_core",
+            decoy,
+            callback
         );
 
         assert(ok);
 
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(300)
-        );
-
-        {
-            std::ifstream trigger(decoy);
-            std::string s;
-            std::getline(trigger, s);
-        }
-
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(700)
-        );
+        const bool received = waitForEvent();
 
         client.stop();
 
         assert(!client.isRunning());
-        assert(count > 0);
+        assert(received);
+        assert(std::filesystem::is_regular_file(
+            logfile
+        ));
 
         std::cout << "    OK received "
-                  << count << " event(s)\n";
+                  << count.load()
+                  << " decoy event(s)\n";
 
         // Test 6: Restart the same client
-        std::cout << "[*] Test 6: restart same EngineClient\n";
+        std::cout
+            << "[*] Test 6: restart same EngineClient\n";
+
+        count.store(0);
 
         bool restarted = client.start(
             "./build/radar_core",
             decoy,
-            [&](const RadarEvent&) {
-                ++count;
-            }
+            callback
         );
 
         assert(restarted);
 
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(300)
-        );
+        const bool receivedAfterRestart =
+            waitForEvent();
 
         client.stop();
 
         assert(!client.isRunning());
+        assert(receivedAfterRestart);
 
-        std::cout << "    OK restart and stop\n";
+        std::cout
+            << "    OK restart, event and stop\n";
+
+        std::filesystem::remove_all(folder);
     }
- // Test 7: Missing executable
+
+    // Test 7: Missing executable
     std::cout << "[*] Test 7: missing executable\n";
     {
         EngineClient client;

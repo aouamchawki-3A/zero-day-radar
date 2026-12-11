@@ -97,6 +97,8 @@ std::string jsonEscape(const std::string& s) {
 // ----------------------------------------------------------------- config
 struct Config {
     std::string scanPath, quarantineDir, logFile, decoyPath;
+    std::string decoyTrustState;
+    bool trustConfigured = false;
     int scanInterval = 5;            // seconds
     double entropyThreshold = 7.5;   // bits per byte (max 8)
 };
@@ -150,6 +152,9 @@ void loadConfig(const std::string& path, bool required) {
                 g_cfg.logFile = val;
             } else if (key == "DECOY_PATH") {
                 g_cfg.decoyPath = val;
+            } else if (key == "DECOY_TRUST_STATE") {
+                g_cfg.trustConfigured = true;
+                g_cfg.decoyTrustState = val;
             } else if (key == "SCAN_INTERVAL") {
                 size_t pos = 0;
                 int v = std::stoi(val, &pos);
@@ -224,7 +229,7 @@ void loadRules(const std::string& path) {
 std::string ruleKeyFor(const std::string& source, const std::string& event) {
     if (source == "decoy") {
         if (event == "access" || event == "open") return "decoy_read";
-        if (event == "overflow") return "events_lost";
+        if (event == "overflow" || event == "watch_lost" || event == "trust_invalid") return "events_lost";
         return "decoy_tamper";
     }
     if (source == "listener") return event == "opened" ? "new_listener" : "listener_closed";
@@ -233,17 +238,19 @@ std::string ruleKeyFor(const std::string& source, const std::string& event) {
 }
 
 // ----------------------------------------------------------------- output
-std::mutex g_outMu;
-std::ofstream g_log;
+class TrustFd {
+public:
+    explicit TrustFd(int fd) : value(fd) {}
+    ~TrustFd() { if (value >= 0) close(value); }
+    TrustFd(const TrustFd&) = delete;
+    TrustFd& operator=(const TrustFd&) = delete;
+    int value;
+};
 
-void openLog(const std::string& path) {
-    if (path.empty()) return;
-    std::error_code ec;
-    auto sz = fs::file_size(path, ec);
-    if (!ec && sz > 5u * 1024 * 1024) fs::rename(path, path + ".1", ec);  // simple rotation
-    g_log.open(path, std::ios::app);
-    if (!g_log) std::cerr << "[!] Cannot open LOG_FILE " << path << ": " << std::strerror(errno) << "\n";
-}
+std::mutex g_outMu;
+TrustFd g_log(-1);
+
+void openLog(const std::string& path);
 
 void emit(const std::string& source, const std::string& event, const std::string& detail) {
     const std::string key = ruleKeyFor(source, event);
@@ -259,7 +266,30 @@ void emit(const std::string& source, const std::string& event, const std::string
 
     std::lock_guard<std::mutex> lk(g_outMu);
     std::cout << o.str() << std::endl;
-    if (g_log.is_open()) g_log << o.str() << '\n' << std::flush;
+    if (g_log.value >= 0) {
+        const std::string line = o.str() + '\n';
+        size_t done = 0;
+
+        while (done < line.size()) {
+            const ssize_t n = write(
+                g_log.value,
+                line.data() + done,
+                line.size() - done
+            );
+
+            if (n < 0 && errno == EINTR)
+                continue;
+
+            if (n <= 0) {
+                std::cerr << "[!] LOG_FILE write failed\n";
+                close(g_log.value);
+                g_log.value = -1;
+                break;
+            }
+
+            done += static_cast<size_t>(n);
+        }
+    }
 }
 
 // ------------------------------------------------------- decoy (inotify)
@@ -275,65 +305,658 @@ const char* eventName(uint32_t mask) {
     return nullptr;
 }
 
-bool ensureDecoy(const std::string& path) {
-    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
 
-    if (fd < 0) {
-        if (errno == EEXIST) {
-            struct stat st{};
 
-            if (lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-                return true;
+bool sameIdentity(const struct stat& a,
+                  const struct stat& b) {
+    return a.st_dev == b.st_dev &&
+           a.st_ino == b.st_ino &&
+           a.st_uid == b.st_uid &&
+           a.st_mode == b.st_mode;
+}
+
+bool safeDirectory(const struct stat& info,
+                   bool final,
+                   bool allowStickyFinal) {
+    if (!S_ISDIR(info.st_mode))
+        return false;
+
+    const uid_t uid = geteuid();
+
+    const bool writable =
+        (info.st_mode & 0022) != 0;
+
+    const bool rootSticky =
+        info.st_uid == 0 &&
+        (info.st_mode & S_ISVTX) != 0;
+
+    if (final) {
+        return (info.st_uid == uid && !writable) ||
+               (allowStickyFinal && rootSticky);
+    }
+
+    return (info.st_uid == 0 || info.st_uid == uid) &&
+           (!writable || rootSticky);
+}
+
+int openSecureDirectory(const fs::path& path,
+                        bool allowStickyFinal = false) {
+    std::error_code ec;
+    const auto absolute = fs::absolute(path, ec);
+
+    if (ec || !absolute.is_absolute())
+        return -1;
+
+    const int flags =
+        O_RDONLY | O_DIRECTORY |
+        O_NOFOLLOW | O_CLOEXEC;
+
+    TrustFd current(open("/", flags));
+    struct stat info{};
+
+    if (current.value < 0 ||
+        fstat(current.value, &info) < 0 ||
+        !safeDirectory(info, false, false))
+        return -1;
+
+    for (const auto& part : absolute.relative_path()) {
+        if (part.empty() || part == ".")
+            continue;
+
+        if (part == "..")
+            return -1;
+
+        const int child = openat(
+            current.value, part.c_str(), flags
+        );
+
+        if (child < 0)
+            return -1;
+
+        close(current.value);
+        current.value = child;
+
+        if (fstat(current.value, &info) < 0 ||
+            !safeDirectory(info, false, false))
+            return -1;
+    }
+
+    if (!safeDirectory(info, true, allowStickyFinal))
+        return -1;
+
+    const int result = current.value;
+    current.value = -1;
+    return result;
+}
+
+bool directoryMatches(const fs::path& path,
+                      const struct stat& expected,
+                      bool allowStickyFinal = false) {
+    TrustFd fd(
+        openSecureDirectory(path, allowStickyFinal)
+    );
+
+    struct stat current{};
+
+    return fd.value >= 0 &&
+           fstat(fd.value, &current) == 0 &&
+           sameIdentity(current, expected);
+}
+
+
+bool safeLogInfo(const struct stat& info) {
+    return S_ISREG(info.st_mode) &&
+           info.st_uid == geteuid() &&
+           (info.st_mode & 07777) == 0600 &&
+           info.st_nlink == 1;
+}
+
+void openLog(const std::string& path) {
+    if (path.empty()) return;
+
+    const auto reject = []() {
+        std::cerr << "[!] Cannot open LOG_FILE: "
+                  << "unsafe path or I/O failure\n";
+    };
+
+    const fs::path target(path);
+    const std::string name =
+        target.filename().string();
+
+    if (name.empty() || name == "." || name == "..")
+        return reject();
+
+    const fs::path parent =
+        target.has_parent_path()
+        ? target.parent_path() : fs::path(".");
+
+    TrustFd dir(openSecureDirectory(parent));
+    struct stat parentInfo{};
+
+    if (dir.value < 0 ||
+        fstat(dir.value, &parentInfo) < 0)
+        return reject();
+
+    const int flags =
+        O_WRONLY | O_APPEND | O_NOFOLLOW |
+        O_CLOEXEC | O_NONBLOCK;
+
+    TrustFd log(-1);
+    struct stat before{}, current{};
+
+    const auto matches = [&](const std::string& entry,
+                             const struct stat& expected) {
+        struct stat actual{};
+
+        return fstatat(dir.value, entry.c_str(),
+                       &actual, AT_SYMLINK_NOFOLLOW) == 0 &&
+               safeLogInfo(actual) &&
+               sameIdentity(actual, expected);
+    };
+
+    bool create = false;
+
+    if (fstatat(dir.value, name.c_str(), &before,
+                AT_SYMLINK_NOFOLLOW) == 0) {
+
+        if (!safeLogInfo(before))
+            return reject();
+
+        log.value = openat(
+            dir.value, name.c_str(), flags
+        );
+
+        if (log.value < 0 ||
+            fstat(log.value, &current) < 0 ||
+            !safeLogInfo(current) ||
+            !sameIdentity(before, current))
+            return reject();
+
+        if (current.st_size > 5 * 1024 * 1024) {
+            const std::string backup = name + ".1";
+            struct stat previous{};
+
+            if (fstatat(dir.value, backup.c_str(),
+                        &previous,
+                        AT_SYMLINK_NOFOLLOW) == 0) {
+                if (!safeLogInfo(previous))
+                    return reject();
+            } else if (errno != ENOENT) {
+                return reject();
             }
 
-            std::cerr << "[!] Existing decoy path is not a regular file: "
-                      << path << "\n";
-            return false;
+            if (!directoryMatches(parent, parentInfo) ||
+                !matches(name, current))
+                return reject();
+
+            if (renameat(dir.value, name.c_str(),
+                         dir.value, backup.c_str()) < 0)
+                return reject();
+
+            if (!matches(backup, current))
+                return reject();
+
+            close(log.value);
+            log.value = -1;
+            create = true;
         }
 
-        std::cerr << "[!] Cannot create decoy " << path
-                  << ": " << std::strerror(errno) << "\n";
+    } else {
+        if (errno != ENOENT)
+            return reject();
+
+        create = true;
+    }
+
+    if (create) {
+        log.value = openat(
+            dir.value, name.c_str(),
+            flags | O_CREAT | O_EXCL, 0600
+        );
+
+        if (log.value < 0 ||
+            fstat(log.value, &current) < 0 ||
+            !S_ISREG(current.st_mode) ||
+            current.st_uid != geteuid() ||
+            current.st_nlink != 1 ||
+            fchmod(log.value, 0600) < 0)
+            return reject();
+    }
+
+    if (fstat(log.value, &current) < 0 ||
+        !safeLogInfo(current) ||
+        !matches(name, current) ||
+        !directoryMatches(parent, parentInfo))
+        return reject();
+
+    g_log.value = log.value;
+    log.value = -1;
+}
+
+bool sameTrustSnapshot(
+    const struct stat& current,
+    const struct stat& expected) {
+
+    return S_ISREG(current.st_mode) &&
+           sameIdentity(current, expected) &&
+           current.st_gid == expected.st_gid &&
+           current.st_nlink == 1 &&
+           expected.st_nlink == 1 &&
+           current.st_size == expected.st_size &&
+           current.st_mtim.tv_sec ==
+               expected.st_mtim.tv_sec &&
+           current.st_mtim.tv_nsec ==
+               expected.st_mtim.tv_nsec &&
+           current.st_ctim.tv_sec ==
+               expected.st_ctim.tv_sec &&
+           current.st_ctim.tv_nsec ==
+               expected.st_ctim.tv_nsec;
+}
+
+bool fileSnapshotMatches(
+    int parent,
+    const std::string& name,
+    const struct stat& expected) {
+
+    struct stat current{};
+
+    return fstatat(
+               parent, name.c_str(),
+               &current, AT_SYMLINK_NOFOLLOW
+           ) == 0 &&
+           sameTrustSnapshot(current, expected);
+}
+
+bool createTrustFile(
+    int parent,
+    const std::string& name,
+    const std::string& data,
+    struct stat& created) {
+
+    TrustFd fd(openat(parent, name.c_str(),
+        O_WRONLY | O_CREAT | O_EXCL |
+        O_NOFOLLOW | O_CLOEXEC, 0600));
+
+    if (fd.value < 0 ||
+        fchmod(fd.value, 0600) < 0)
+        return false;
+
+    size_t done = 0;
+
+    while (done < data.size()) {
+        ssize_t n = write(
+            fd.value,
+            data.data() + done,
+            data.size() - done
+        );
+
+        if (n < 0 && errno == EINTR)
+            continue;
+
+        if (n <= 0)
+            return false;
+
+        done += static_cast<size_t>(n);
+    }
+
+    if (fsync(fd.value) < 0 ||
+        fsync(parent) < 0)
+        return false;
+
+    struct stat snapshot{};
+
+    if (fstat(fd.value, &snapshot) < 0 ||
+        !S_ISREG(snapshot.st_mode) ||
+        snapshot.st_uid != geteuid() ||
+        (snapshot.st_mode & 07777) != 0600 ||
+        snapshot.st_nlink != 1 ||
+        snapshot.st_size !=
+            static_cast<off_t>(data.size()))
+        return false;
+
+    if (!fileSnapshotMatches(
+            parent, name, snapshot))
+        return false;
+
+    created = snapshot;
+
+    return true;
+}
+
+bool verifyTrustFile(int parent, const std::string& name,
+                     const std::string& expected,
+                     struct stat& info) {
+    TrustFd fd(openat(parent, name.c_str(),
+        O_RDONLY | O_NOFOLLOW |
+        O_NONBLOCK | O_CLOEXEC));
+
+    if (fd.value < 0 || fstat(fd.value, &info) < 0)
+        return false;
+
+    if (!S_ISREG(info.st_mode) ||
+        (info.st_mode & 07777) != 0600 ||
+        info.st_uid != geteuid() ||
+        info.st_nlink != 1 ||
+        info.st_size != static_cast<off_t>(expected.size()))
+        return false;
+
+    std::string actual;
+    char buffer[256];
+
+    while (actual.size() <= expected.size()) {
+        ssize_t n = read(fd.value, buffer, sizeof buffer);
+
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return false;
+        if (n == 0) break;
+
+        actual.append(buffer, static_cast<size_t>(n));
+    }
+
+    struct stat current{};
+
+    return actual == expected &&
+        fstatat(parent, name.c_str(), &current,
+                AT_SYMLINK_NOFOLLOW) == 0 &&
+        sameIdentity(info, current) &&
+        current.st_nlink == 1 &&
+        current.st_size == info.st_size &&
+        current.st_mtim.tv_sec == info.st_mtim.tv_sec &&
+        current.st_mtim.tv_nsec == info.st_mtim.tv_nsec &&
+        current.st_ctim.tv_sec == info.st_ctim.tv_sec &&
+        current.st_ctim.tv_nsec == info.st_ctim.tv_nsec;
+}
+
+bool persistentTrust(const std::string& target,
+                     bool enroll,
+                     struct stat* verifiedFile = nullptr) {
+    const fs::path decoy(target);
+    const fs::path state(g_cfg.decoyTrustState);
+
+    if (!state.is_absolute() ||
+        decoy.filename().empty() ||
+        state.filename().empty())
+        return false;
+
+    const fs::path parent = decoy.has_parent_path()
+        ? decoy.parent_path() : fs::path(".");
+
+    const fs::path trustParent = state.parent_path();
+
+    TrustFd d(openSecureDirectory(parent));
+
+    TrustFd t(openSecureDirectory(trustParent));
+
+    struct stat di{}, ti{}, fi{}, si{};
+    struct stat createdDecoy{}, createdState{};
+
+    if (d.value < 0 || t.value < 0 ||
+        fstat(d.value, &di) < 0 ||
+        fstat(t.value, &ti) < 0)
+        return false;
+
+    if (di.st_uid != geteuid() ||
+        (di.st_mode & 0022) != 0 ||
+        ti.st_uid != geteuid() ||
+        (ti.st_mode & 07777) != 0700)
+        return false;
+
+    std::error_code ec1, ec2;
+    auto a = fs::canonical(parent, ec1);
+    auto b = fs::canonical(trustParent, ec2);
+
+    if (ec1 || ec2) return false;
+
+    auto relative = b.lexically_relative(a);
+
+    if (!relative.empty() &&
+        *relative.begin() != "..")
+        return false;
+
+    auto directoriesValid = [&]() {
+        return directoryMatches(parent, di) &&
+               directoryMatches(trustParent, ti) &&
+               directoryMatches(a, di) &&
+               directoryMatches(b, ti);
+    };
+
+    if (!directoriesValid()) return false;
+
+    const std::string dn = decoy.filename().string();
+    const std::string sn = state.filename().string();
+    const std::string pending = sn + ".pending";
+
+    struct stat pendingInfo{};
+
+    const auto absent = [](int fd,
+                           const std::string& name) {
+        struct stat info{};
+
+        if (fstatat(fd, name.c_str(), &info,
+                    AT_SYMLINK_NOFOLLOW) == 0)
+            return false;
+
+        return errno == ENOENT;
+    };
+
+    if (!absent(t.value, pending)) {
+        std::cerr
+            << "[!] Pending enrollment exists or "
+            << "cannot be checked; trust rejected\n";
         return false;
     }
 
-    // Synthetic placeholders only; these are not real credentials.
-    const char bait[] =
+    const std::string bait =
         "decoy-user:NOT-A-REAL-CREDENTIAL\n"
         "backup-user:NOT-A-REAL-CREDENTIAL\n";
 
-    size_t total = 0;
-    const size_t length = sizeof(bait) - 1;
-
-    while (total < length) {
-        ssize_t n = write(fd, bait + total, length - total);
-
-        if (n < 0) {
-            if (errno == EINTR) continue;
-
-            std::cerr << "[!] Cannot write decoy: "
-                      << std::strerror(errno) << "\n";
-            close(fd);
+    if (enroll) {
+        if (fstatat(t.value, sn.c_str(), &si,
+                    AT_SYMLINK_NOFOLLOW) == 0 ||
+            errno != ENOENT)
             return false;
-        }
 
-        if (n == 0) {
-            std::cerr << "[!] Decoy write returned zero bytes\n";
-            close(fd);
+        if (!absent(d.value, dn))
             return false;
-        }
 
-        total += static_cast<size_t>(n);
+        if (!createTrustFile(
+                t.value, pending,
+                "zero-day-radar-enrollment-pending-v1\n",
+                pendingInfo))
+            return false;
+
+        if (!directoriesValid())
+            return false;
+
+        if (!createTrustFile(
+                d.value, dn, bait, createdDecoy))
+            return false;
     }
 
-    if (close(fd) < 0) {
-        std::cerr << "[!] Cannot close decoy file: "
-                  << std::strerror(errno) << "\n";
+    if (!verifyTrustFile(d.value, dn, bait, fi))
+        return false;
+
+    if (enroll &&
+        !sameTrustSnapshot(fi, createdDecoy))
+        return false;
+
+    auto identity = [](const struct stat& st) {
+        return std::to_string(st.st_dev) + ":" +
+               std::to_string(st.st_ino) + ":" +
+               std::to_string(st.st_uid) + ":" +
+               std::to_string(st.st_mode) + "\n";
+    };
+
+    const std::string record =
+        "zero-day-radar-trust-v1\n" +
+        a.string() + "/" + dn + "\n" +
+        identity(di) + identity(fi);
+
+    if (!directoriesValid()) return false;
+
+    if (enroll &&
+        !createTrustFile(
+            t.value, sn, record, createdState))
+        return false;
+
+    if (!verifyTrustFile(t.value, sn, record, si))
+        return false;
+
+    if (enroll &&
+        !sameTrustSnapshot(si, createdState))
+        return false;
+
+    if (!directoriesValid())
+        return false;
+
+    if (!fileSnapshotMatches(d.value, dn, fi) ||
+        !fileSnapshotMatches(t.value, sn, si))
+        return false;
+
+    if (!directoriesValid())
+        return false;
+
+    if (enroll) {
+        if (!fileSnapshotMatches(
+                t.value, pending, pendingInfo) ||
+            !fileSnapshotMatches(d.value, dn, fi) ||
+            !fileSnapshotMatches(t.value, sn, si) ||
+            !directoriesValid())
+            return false;
+
+        if (unlinkat(t.value, pending.c_str(), 0) < 0)
+            return false;
+
+        if (fsync(t.value) < 0) {
+            // Best effort: restore the pending marker
+            // if completion durability is uncertain.
+            struct stat restored{};
+
+            if (!createTrustFile(
+                    t.value, pending,
+                    "zero-day-radar-enrollment-pending-v1\n",
+                    restored)) {
+                std::cerr
+                    << "[!] Cannot restore pending marker\n";
+            }
+
+            std::cerr
+                << "[!] Enrollment durability uncertain\n";
+
+            return false;
+        }
+
+    } else if (!absent(t.value, pending)) {
         return false;
     }
 
-    std::cerr << "[*] Created decoy file: " << path << "\n";
+    if (verifiedFile)
+        *verifiedFile = fi;
+
     return true;
 }
+
+bool ensureDecoy(const std::string& path,
+                 struct stat& parentSnapshot,
+                 struct stat& fileSnapshot) {
+    const fs::path decoy(path);
+
+    const fs::path parent = decoy.has_parent_path()
+        ? decoy.parent_path() : fs::path(".");
+
+    const std::string name =
+        decoy.filename().string();
+
+    if (name.empty() || name == "." || name == "..")
+        return false;
+
+    TrustFd dir(openSecureDirectory(parent, true));
+
+    struct stat di{}, fi{}, existing{};
+    struct stat createdFile{};
+    bool created = false;
+
+    if (dir.value < 0 ||
+        fstat(dir.value, &di) < 0)
+        return false;
+
+    if (!directoryMatches(parent, di, true))
+        return false;
+
+    const std::string bait =
+        "decoy-user:NOT-A-REAL-CREDENTIAL\n"
+        "backup-user:NOT-A-REAL-CREDENTIAL\n";
+
+    if (fstatat(dir.value, name.c_str(), &existing,
+                AT_SYMLINK_NOFOLLOW) < 0) {
+
+        if (errno != ENOENT)
+            return false;
+
+        if (!createTrustFile(
+                dir.value, name, bait, createdFile))
+            return false;
+
+        created = true;
+
+    } else if (!S_ISREG(existing.st_mode)) {
+        std::cerr << "[!] Invalid decoy file type\n";
+        return false;
+    }
+
+    if (!verifyTrustFile(dir.value, name, bait, fi) ||
+        (created &&
+         !sameTrustSnapshot(fi, createdFile)) ||
+        !directoryMatches(parent, di, true)) {
+        std::cerr << "[!] Decoy integrity validation failed\n";
+        return false;
+    }
+
+    parentSnapshot = di;
+    fileSnapshot = fi;
+
+    return true;
+}
+
+bool defaultDecoyUnchanged(
+    const std::string& path,
+    const struct stat& parentSnapshot,
+    const struct stat& fileSnapshot) {
+
+    const fs::path decoy(path);
+    const fs::path parent = decoy.has_parent_path()
+        ? decoy.parent_path() : fs::path(".");
+
+    TrustFd dir(openSecureDirectory(parent, true));
+
+    struct stat di{}, fi{};
+
+    if (dir.value < 0 ||
+        fstat(dir.value, &di) < 0 ||
+        !sameIdentity(di, parentSnapshot))
+        return false;
+
+    if (fstatat(dir.value,
+                decoy.filename().c_str(),
+                &fi, AT_SYMLINK_NOFOLLOW) < 0)
+        return false;
+
+    return sameIdentity(fi, fileSnapshot) &&
+           S_ISREG(fi.st_mode) &&
+           fi.st_gid == fileSnapshot.st_gid &&
+           fi.st_nlink == 1 &&
+           fi.st_size == fileSnapshot.st_size &&
+           fi.st_mtim.tv_sec ==
+               fileSnapshot.st_mtim.tv_sec &&
+           fi.st_mtim.tv_nsec ==
+               fileSnapshot.st_mtim.tv_nsec &&
+           fi.st_ctim.tv_sec ==
+               fileSnapshot.st_ctim.tv_sec &&
+           fi.st_ctim.tv_nsec ==
+               fileSnapshot.st_ctim.tv_nsec &&
+           directoryMatches(parent, di, true);
+}
+
 
 
 // -------------------------------------------------- listeners (/proc/net)
@@ -434,7 +1057,24 @@ bool skipDirName(const std::string& n) {
     return kSkip.count(n) > 0;
 }
 
-void scanLoop(fs::path root) {
+bool isDecoyFile(const fs::path& candidate,
+                 const fs::path& decoy) {
+    std::error_code ec1, ec2;
+
+    const auto a = fs::absolute(candidate, ec1);
+    const auto b = fs::absolute(decoy, ec2);
+
+    if (!ec1 && !ec2 &&
+        a.lexically_normal() == b.lexically_normal()) {
+        return true;
+    }
+
+    std::error_code ec;
+    return fs::equivalent(candidate, decoy, ec) && !ec;
+}
+
+void scanLoop(fs::path root, fs::path decoy,
+              struct stat decoyIdentity) {
     using Clock = fs::file_time_type::clock;
 
     constexpr size_t kMaxVisited = 50000;
@@ -499,9 +1139,17 @@ void scanLoop(fs::path root) {
                     if (entryError) {
                         complete = false;
                     } else if (isRegular && !skipExtension(entry.path())) {
-                        const auto mt = entry.last_write_time(entryError);
+                        struct stat expected{};
 
-                        if (entryError) {
+                        const bool snapshotOk =
+                            lstat(entry.path().c_str(),
+                                  &expected) == 0 &&
+                            S_ISREG(expected.st_mode);
+
+                        const auto mt =
+                            entry.last_write_time(entryError);
+
+                        if (!snapshotOk || entryError) {
                             complete = false;
                         } else if (mt > lastScan) {
                             const std::string key = entry.path().string();
@@ -510,7 +1158,10 @@ void scanLoop(fs::path root) {
                             double entropy = 0.0;
 
                             if ((prev == alerted.end() || prev->second != mt) &&
-                                radar::fileEntropy(entry.path(), entropy) &&
+                                !isDecoyFile(entry.path(), decoy) &&
+                                radar::fileEntropy(
+                                    entry.path(), entropy,
+                                    &expected, &decoyIdentity) &&
                                 entropy >= g_cfg.entropyThreshold) {
 
                                 char value[16];
@@ -553,9 +1204,19 @@ void scanLoop(fs::path root) {
 
 // ------------------------------------------------------------------- main
 int run(const std::string& target) {
+    struct stat defaultParent{}, defaultFile{};
     const char* rp = std::getenv("RADAR_RULES_PATH");
     loadRules((rp && *rp) ? rp : "rules.txt");
-    if (!ensureDecoy(target)) return 1;
+    if (g_cfg.trustConfigured) {
+        if (!persistentTrust(target, false)) {
+            std::cerr << "[!] Decoy trust validation failed\n";
+            emit("decoy", "trust_invalid", target);
+            return 1;
+        }
+    } else if (!ensureDecoy(
+        target, defaultParent, defaultFile)) {
+        return 1;
+    }
 
     const std::string dir = dirOf(target), name = baseOf(target);
 
@@ -564,14 +1225,97 @@ int run(const std::string& target) {
         std::cerr << "[!] inotify_init1 failed: " << std::strerror(errno) << "\n";
         return 1;
     }
-    const uint32_t mask = IN_ACCESS | IN_OPEN | IN_MODIFY | IN_ATTRIB |
-                          IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
-    int wd = inotify_add_watch(fd, dir.c_str(), mask);
+    const uint32_t mask = (g_cfg.trustConfigured ? 0u : (IN_ACCESS | IN_OPEN)) |
+                          IN_MODIFY | IN_ATTRIB |
+                          IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+                          IN_DELETE_SELF | IN_MOVE_SELF;
+    int wd = inotify_add_watch(
+        fd, dir.c_str(),
+        mask | IN_ONLYDIR | IN_DONT_FOLLOW);
     if (wd < 0) {
         std::cerr << "[!] Cannot watch " << dir << ": " << std::strerror(errno) << "\n";
         close(fd);
         return 1;
     }
+    if (!g_cfg.trustConfigured) {
+        if (!defaultDecoyUnchanged(
+                target, defaultParent, defaultFile) ||
+            inotify_add_watch(
+                fd, dir.c_str(),
+                mask | IN_MASK_ADD |
+                IN_ONLYDIR | IN_DONT_FOLLOW) != wd ||
+            !defaultDecoyUnchanged(
+                target, defaultParent, defaultFile)) {
+
+            std::cerr
+                << "[!] Decoy changed during watch setup\n";
+
+            emit("decoy", "watch_lost", target);
+            close(fd);
+            return 1;
+        }
+    }
+
+    int trustWd = -1;
+    if (g_cfg.trustConfigured) {
+        trustWd = inotify_add_watch(fd,
+            fs::path(g_cfg.decoyTrustState).parent_path().c_str(),
+            IN_MODIFY | IN_ATTRIB | IN_CREATE | IN_DELETE |
+            IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF |
+            IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW);
+        if (trustWd < 0 || trustWd == wd) {
+            emit("decoy", "trust_invalid", target);
+            close(fd);
+            return 1;
+        }
+    }
+
+    if (g_cfg.trustConfigured &&
+        !persistentTrust(target, false, &defaultFile)) {
+        emit("decoy", "trust_invalid", target);
+        close(fd);
+        return 1;
+    }
+
+    if (g_cfg.trustConfigured) {
+        const auto trustParent =
+            fs::path(g_cfg.decoyTrustState)
+                .parent_path();
+
+        const int confirmedTrustWd =
+            inotify_add_watch(
+                fd, trustParent.c_str(),
+                IN_MODIFY | IN_ATTRIB |
+                IN_CREATE | IN_DELETE |
+                IN_MOVED_FROM | IN_MOVED_TO |
+                IN_DELETE_SELF | IN_MOVE_SELF |
+                IN_MASK_ADD |
+                IN_ONLYDIR | IN_DONT_FOLLOW
+            );
+
+        if (confirmedTrustWd < 0 ||
+            confirmedTrustWd != trustWd ||
+            confirmedTrustWd == wd) {
+
+            std::cerr
+                << "[!] Trust watch identity mismatch\n";
+
+            emit("decoy", "trust_invalid", target);
+
+            close(fd);
+            return 1;
+        }
+    }
+
+    if (g_cfg.trustConfigured &&
+        inotify_add_watch(fd, dir.c_str(),
+            IN_ACCESS | IN_OPEN | IN_MASK_ADD |
+            IN_ONLYDIR | IN_DONT_FOLLOW) != wd) {
+        emit("decoy", "trust_invalid", target);
+        close(fd);
+        return 1;
+    }
+
     std::cerr << "[*] Zero-Day Radar Core v3.3 watching decoy: " << target << "\n";
 
     std::thread scanner;
@@ -580,7 +1324,12 @@ int run(const std::string& target) {
         if (fs::is_directory(g_cfg.scanPath, ec)) {
             std::cerr << "[*] Entropy scanner on " << g_cfg.scanPath << " every "
                       << g_cfg.scanInterval << "s (threshold " << g_cfg.entropyThreshold << ")\n";
-            scanner = std::thread(scanLoop, fs::path(g_cfg.scanPath));
+            scanner = std::thread(
+                scanLoop,
+                fs::path(g_cfg.scanPath),
+                fs::path(target),
+                defaultFile
+            );
         } else {
             std::cerr << "[!] SCAN_PATH is not a directory (" << g_cfg.scanPath << "): scanner disabled\n";
         }
@@ -588,6 +1337,13 @@ int run(const std::string& target) {
     if (!g_cfg.quarantineDir.empty())
         std::cerr << "[*] QUARANTINE_DIR is set but automatic quarantine is not implemented: alerts only\n";
 
+    bool watchLost = false;
+
+    auto loseWatch = [&]() {
+        emit("decoy", "watch_lost", target);
+        watchLost = true;
+        g_stop = true;
+    };
     alignas(inotify_event) char buf[16 * 1024];
     pollfd pfd{fd, POLLIN, 0};
     std::set<int> knownPorts;
@@ -602,6 +1358,7 @@ if (!listeningPorts(knownPorts)) {
         if (pr < 0) {
             if (errno == EINTR) continue;
             std::cerr << "[!] poll: " << std::strerror(errno) << "\n";
+            loseWatch();
             break;
         }
         if (std::chrono::steady_clock::now() - lastScan >= std::chrono::seconds(2)) {
@@ -610,10 +1367,24 @@ if (!listeningPorts(knownPorts)) {
         }
         if (pr == 0) continue;
 
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+            !(pfd.revents & POLLIN)) {
+            std::cerr << "[!] poll revents: "
+                      << pfd.revents << "\n";
+            loseWatch();
+            break;
+        }
+
         ssize_t len = read(fd, buf, sizeof buf);
         if (len < 0) {
             if (errno == EINTR || errno == EAGAIN) continue;
             std::cerr << "[!] read: " << std::strerror(errno) << "\n";
+            loseWatch();
+            break;
+        }
+        if (len == 0) {
+            std::cerr << "[!] Unexpected inotify EOF\n";
+            loseWatch();
             break;
         }
         for (char* p = buf; p < buf + len;) {
@@ -622,7 +1393,41 @@ if (!listeningPorts(knownPorts)) {
             if (ev->mask & IN_Q_OVERFLOW) {
                 std::cerr << "[!] inotify queue overflow: events were lost\n";
                 emit("decoy", "overflow", target);
+                watchLost = true;
+                g_stop = true;
+                break;
+            }
+            if (trustWd >= 0 && ev->wd == trustWd) {
+                const std::string stateName =
+                    fs::path(g_cfg.decoyTrustState)
+                        .filename().string();
+
+                const std::string pendingName =
+                    stateName + ".pending";
+
+                const bool trustEntryChanged =
+                    ev->len > 0 &&
+                    (stateName == ev->name ||
+                     pendingName == ev->name);
+
+                if ((ev->mask & (IN_DELETE_SELF |
+                                 IN_MOVE_SELF |
+                                 IN_IGNORED |
+                                 IN_UNMOUNT)) ||
+                    (ev->len == 0 &&
+                     (ev->mask & IN_ATTRIB)) ||
+                    trustEntryChanged) {
+                    emit("decoy", "trust_invalid", target);
+                    watchLost = true;
+                    g_stop = true;
+                    break;
+                }
                 continue;
+            }
+            if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF |
+                            IN_IGNORED | IN_UNMOUNT)) {
+                loseWatch();
+                break;
             }
             if (ev->len == 0 || name != ev->name) continue;
             if (const char* en = eventName(ev->mask)) emit("decoy", en, target);
@@ -634,7 +1439,7 @@ if (!listeningPorts(knownPorts)) {
     if (scanner.joinable()) scanner.join();
     inotify_rm_watch(fd, wd);
     close(fd);
-    return 0;
+    return watchLost ? 1 : 0;
 }
 
 }  // namespace
@@ -653,8 +1458,26 @@ int main(int argc, char** argv) {
     std::string target = "/tmp/decoy_passwords.txt";
     if (!g_cfg.decoyPath.empty()) target = g_cfg.decoyPath;
     if (const char* env = std::getenv("RADAR_MONITOR_PATH"); env && *env) target = env;
+    if (argc == 2 && std::string(argv[1]) == "--print-decoy-trust-state") {
+        if (g_cfg.trustConfigured) {
+            if (!fs::path(g_cfg.decoyTrustState).is_absolute()) return 1;
+            std::cout << g_cfg.decoyTrustState;
+        }
+        std::cout << std::endl;
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--print-decoy-path") {
         std::cout << target << std::endl;
+        return 0;
+    }
+    if (argc == 2 &&
+        std::string(argv[1]) == "--enroll-decoy") {
+        if (!g_cfg.trustConfigured ||
+            !persistentTrust(target, true)) {
+            std::cerr << "[!] Decoy enrollment rejected\n";
+            return 1;
+        }
+        std::cerr << "[*] Decoy enrollment completed\n";
         return 0;
     }
     if (argc > 1 && argv[1][0] == '-') {

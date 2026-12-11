@@ -8,3 +8,6 @@ HIGH | unauthorized_privilege | رصد محاولة تصعيد صلاحيات م
 MEDIUM | high_entropy | اكتشاف ملف ذو إنتروبيا عالية أو مشفر محتمل
 MEDIUM | suspicious_process | نشاط عملية غير معتاد في مسار نظام حساس
 LOW | file_access | تصفح أو فتح اعتيادي لملف مراقبة فرعي
+
+HIGH | decoy_tamper | Honeypot file tampering detected
+HIGH | events_lost | Monitoring events lost; visibility degraded

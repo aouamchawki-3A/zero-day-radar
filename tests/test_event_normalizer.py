@@ -90,4 +90,10 @@ def test_diagnostic_events():
         "event": "overflow",
         "level": "HIGH",
         "detail": "/tmp/decoy.txt"
-    }) is None
+    }) == {
+        "entity_id": "monitor:decoy:/tmp/decoy.txt",
+        "source": "decoy",
+        "event": "overflow",
+        "level": "HIGH",
+        "severity_score": 50.0
+    }

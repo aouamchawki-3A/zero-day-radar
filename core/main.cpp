@@ -67,7 +67,7 @@ public:
 int main() {
     std::cerr << "[*] Zero-Day Radar Core Initialized. Monitoring active decoys..." << std::endl;
 
-    PythonBridge bridge("/home/chawki/zero-day-radar/python/bridge_worker.py");
+    PythonBridge bridge("python/bridge_worker.py");
 
     // إعداد مراقبة الـ inotify للملف الوهمي
     int fd = inotify_init();

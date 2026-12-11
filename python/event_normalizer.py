@@ -41,6 +41,12 @@ def normalize_event(data):
 
         entity = "file:" + match.group(1)
 
+    elif source == "decoy" and event in ("overflow", "watch_lost"):
+        entity = "monitor:decoy:" + detail
+
+    elif source == "decoy" and event == "trust_invalid":
+        entity = "trust:decoy:" + detail
+
     elif source == "decoy":
         if event not in (
             "open", "access", "modify", "attrib",
@@ -52,11 +58,11 @@ def normalize_event(data):
     elif source == "python_honeypot":
         if event not in (
             "delete", "modify", "attrib",
-            "invalid_type", "monitor_error"
+            "invalid_type", "monitor_error", "state_invalid"
         ):
             return None
 
-        entity = "file:" + detail
+        entity = ("monitor:python_honeypot:" if event == "monitor_error" else "file:") + detail
     elif source == "listener" and event == "opened":
         match = re.fullmatch(r"tcp/([0-9]{1,5})", detail)
 

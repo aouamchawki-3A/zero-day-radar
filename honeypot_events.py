@@ -6,6 +6,7 @@ class HoneypotEventAdapter:
 
     RULES = {
         "[ALERT] Honeypot file deleted.": ("delete", "HIGH"),
+        "[ALERT] Honeypot state invalid.": ("state_invalid", "HIGH"),
         "[ALERT] Honeypot integrity violation.": ("modify", "HIGH"),
         "[ALERT] Honeypot permissions changed.": ("attrib", "HIGH"),
         "[ALERT] Invalid honeypot file type.": ("invalid_type", "HIGH"),

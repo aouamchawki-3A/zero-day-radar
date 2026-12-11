@@ -1,0 +1,19 @@
+# Zero-Day Radar v3.3
+# Copy to radar.conf and configure locally.
+
+SCAN_INTERVAL=5
+ENTROPY_THRESHOLD=7.5
+
+# Optional entropy scanner:
+# SCAN_PATH=/absolute/path/to/scan
+
+# Optional secure JSONL logging:
+# LOG_FILE=/absolute/path/to/private/radar.log
+
+# Optional custom decoy:
+# DECOY_PATH=/absolute/path/to/decoy.txt
+
+# Optional persistent C++ trust:
+# DECOY_TRUST_STATE=/absolute/path/to/trust/core.state
+
+# Automatic quarantine is not implemented.
