@@ -1,4 +1,4 @@
-# 🛡️ Zero-Day Radar v3.3.0
+# 🛡️ Zero-Day Radar v3.3.1
 
 ![Tests](https://img.shields.io/badge/Tests-643_Passed-brightgreen)
 ![C++](https://img.shields.io/badge/C%2B%2B-17-blue)
@@ -296,9 +296,9 @@ new pending enrollment lifecycle.
 Restoring a pending marker after a synchronization
 failure is a best-effort recovery operation.
 
-## V3.3 Supported Components
+## V3.3.1 Supported Components
 
-The validated V3.3 runtime includes:
+The validated V3.3.1 runtime includes:
 
 - src/radar_core.cpp (C++ detection engine).
 - dashboard.py (SOC dashboard).
@@ -309,7 +309,7 @@ Legacy source files are retained for historical
 and development purposes.
 
 Legacy applications, API interfaces and the optional
-ImGui frontend are outside the validated V3.3
+ImGui frontend are outside the validated V3.3.1
 runtime scope.
 
 Prebuilt radar_engine and radar_gui binaries are
@@ -319,11 +319,11 @@ Some legacy applications require radar_engine
 for their original C++ functionality.
 
 Use make core and dashboard.py for the supported
-V3.3 runtime.
+V3.3.1 runtime.
 
 The image docs/images/soc-dashboard.png shows
 an earlier dashboard design, not the complete
-V3.3 interface.
+V3.3.1 interface.
 
 ## Python Persistent Trust V2
 
@@ -403,6 +403,19 @@ Manual SOC dashboard validation also passed:
 
 After changing the Python sensor runtime path,
 109 targeted compatibility tests also passed.
+
+### V3.3.1 Final Verification
+
+December 11, 2026:
+
+- 617 Python tests passed in 85.37 seconds.
+- 26 C++ test cases passed.
+- Total: 643 successful test cases.
+- Persistent trust stability: 45/45 repeated cases passed.
+- One earlier enrollment timeout occurred.
+- The timeout did not recur during subsequent checks.
+- Its root cause remains unconfirmed.
+- No timeout limits or security checks were relaxed.
 
 ### Clean Environment Verification
 
