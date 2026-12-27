@@ -110,10 +110,21 @@ EMAIL_CODES = COMMON_CODES | AUTH_CODES | frozenset({
     for code in MAILBOX_CODES
 )
 
+CLICKFIX_CODES = COMMON_CODES | frozenset({
+    "clickfix_terminal_instruction",
+    "clickfix_clipboard_instruction",
+    "clickfix_verification_execution",
+    "clickfix_download_execution",
+    "clickfix_clipboard_control",
+    "clickfix_hidden_executable_link",
+})
+
+
 ALLOWED_CODES = {
     "url": URL_CODES,
     "jwt": JWT_CODES,
-    "email": EMAIL_CODES
+    "email": EMAIL_CODES,
+    "clickfix": CLICKFIX_CODES
 }
 
 VERIFICATION_FIELDS = {

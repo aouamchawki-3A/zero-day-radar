@@ -46,6 +46,7 @@ def window(root):
     ("url", 16384),
     ("jwt", 16384),
     ("email", 65536),
+    ("clickfix", 65536),
 ])
 @pytest.mark.parametrize("oversized", [False, True])
 def test_real_input_limits(
@@ -170,7 +171,7 @@ def test_real_analysis_privacy(root, window):
 
 
 @pytest.mark.parametrize("kind", [
-    "url", "email", "jwt"
+    "url", "email", "jwt", "clickfix"
 ])
 def test_soc_analysis_isolation(
     root, kind, capfd, caplog
@@ -212,6 +213,21 @@ def test_soc_analysis_isolation(
             "Isolated Sender",
             "isolated@example.test",
             "private@other.test"
+        )
+
+    elif kind == "clickfix":
+        raw = (
+            "<p>Verify you are human.</p>"
+            "<p>Open the terminal and paste the command.</p>"
+            '<button data-clipboard-text="ISOLATED_PRIVATE_TEST">'
+            "Copy</button>"
+            '<a href="/isolated-private.exe" hidden>Download</a>'
+        )
+
+        secrets = (
+            raw,
+            "ISOLATED_PRIVATE_TEST",
+            "/isolated-private.exe"
         )
 
     else:
@@ -297,3 +313,50 @@ def test_soc_analysis_isolation(
         assert secret not in captured.out
         assert secret not in captured.err
         assert secret not in caplog.text
+
+
+
+def test_real_clickfix_analysis(root, window):
+    buttons = [
+        button for button in window.mode_buttons
+        if button.cget("value") == "clickfix"
+    ]
+
+    assert len(buttons) == 1
+
+    buttons[0].invoke()
+    assert window.kind.get() == "clickfix"
+
+    raw = (
+        "<p>Verify you are human.</p>"
+        "<p>Open the terminal and paste the command.</p>"
+        '<button data-clipboard-text="PRIVATE_TEST">'
+        "Copy</button>"
+        '<a href="/sample.exe" hidden>Download</a>'
+    )
+
+    window.input_area.insert("1.0", raw)
+    window.start_analysis()
+
+    deadline = time.monotonic() + 5.0
+
+    while window.busy and time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.01)
+
+    assert not window.busy
+    assert window.poll_id is None
+
+    assert window.score_label.cget("text") == (
+        "RISK SCORE: 70/100"
+    )
+    assert window.level_label.cget("text") == "HIGH"
+
+    assert window.input_area.get("1.0", "end-1c") == ""
+
+    output = window.output_area.get("1.0", "end-1c")
+
+    assert "TRUST VERIFIED: NO" in output
+    assert "clickfix hidden executable link" in output
+    assert "PRIVATE_TEST" not in output
+    assert "/sample.exe" not in output

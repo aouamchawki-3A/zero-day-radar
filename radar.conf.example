@@ -1,4 +1,4 @@
-# Zero-Day Radar v3.3.1
+# Zero-Day Radar v3.3.2
 # Copy to radar.conf and configure locally.
 
 SCAN_INTERVAL=5

@@ -1,4 +1,5 @@
 import re
+from ipaddress import IPv4Address
 SEVERITY_SCORES = {
     "LOW": 10.0,
     "MEDIUM": 25.0,
@@ -75,6 +76,38 @@ def normalize_event(data):
             return None
 
         entity = f"listener:tcp/{port}"
+
+
+
+    elif source == "network_radar":
+        if event not in (
+            "mac_changed",
+            "ip_mac_conflict",
+            "gateway_mac_changed",
+        ) or level != "MEDIUM":
+            return None
+
+        match = re.fullmatch(
+            r"([A-Za-z0-9_.-]{1,15})/([0-9.]{7,15})",
+            detail,
+        )
+
+        if not match:
+            return None
+
+        try:
+            address = IPv4Address(match.group(2))
+        except ValueError:
+            return None
+
+        if (
+            address.is_unspecified
+            or address.is_multicast
+            or int(address) == 0xffffffff
+        ):
+            return None
+
+        entity = f"network:{match.group(1)}:{address}"
 
     else:
         return None

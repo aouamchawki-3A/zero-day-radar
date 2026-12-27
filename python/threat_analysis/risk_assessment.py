@@ -5,6 +5,26 @@ from .redaction import sanitize_analysis
 
 RISK_RULES = (
     (
+        "clickfix_hidden_executable_link", 15,
+        ("clickfix_hidden_executable_link",)
+    ),
+    (
+        "clickfix_terminal_instruction", 10,
+        ("clickfix_terminal_instruction",)
+    ),
+    (
+        "clickfix_clipboard_instruction", 10,
+        ("clickfix_clipboard_instruction",)
+    ),
+    (
+        "clickfix_verification_execution", 35,
+        ("clickfix_verification_execution",)
+    ),
+    (
+        "clickfix_download_execution", 15,
+        ("clickfix_download_execution",)
+    ),
+    (
         "embedded_credentials", 35,
         ("embedded_userinfo",)
     ),

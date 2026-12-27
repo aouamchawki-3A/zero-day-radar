@@ -16,6 +16,26 @@ from honeypot_monitor import monitor_honeypot, decoy_paths_overlap
 from soc_modules import honeypot_state_path
 from honeypot_events import HoneypotEventAdapter
 from sensor_watchdog import SensorWatchdog
+from python.network_radar.radar_panel import RadarPanel
+from python.network_radar.device_trust import DeviceTrustRegistry
+from python.network_radar.radar_view import (
+    RadarNode,
+    apply_radar_trust,
+    apply_device_intelligence,
+    apply_known_devices,
+    radar_node_identity,
+)
+from python.network_radar.known_device_memory import KnownDeviceMemory
+from python.network_radar.device_intelligence import DeviceIntelligence
+from python.network_radar.vendor_lookup import VendorLookup
+from python.network_radar.neighbor_state import read_neighbor_states
+from python.network_radar.radar_alerts import (
+    RadarAlertTracker,
+    apply_radar_alerts,
+)
+from python.network_radar.dashboard_bridge import (
+    NetworkUpdate, run_network_bridge,
+)
 from event_activity import EventActivity
 from threat_analysis_window import ThreatAnalysisWindow
 class LiveSOCDashboard:
@@ -52,12 +72,28 @@ class LiveSOCDashboard:
         self.core_thread = None
         self.honeypot_thread = None
         self.honeypot_stop_event = threading.Event()
+        self.network_enabled = False
+        self.network_thread = None
+        self.network_stop_event = threading.Event()
+        self.network_stop_event.set()
+        self.network_watchdog = None
+        self.network_health_state = 'OFFLINE'
+        self.network_update = None
+        self.network_liveness_state = 'INACTIVE'
+        self.network_watchdog_timed_out = False
+        self.network_dropped_events = 0
+        self.network_radar_alerts = RadarAlertTracker()
+        self.network_device_trust = DeviceTrustRegistry()
+        self.network_device_intelligence = None
         self.honeypot_path = (
             Path.home()
             / ".local"
             / "state"
             / "zero-day-radar-python"
             / "secret_keys.env"
+        )
+        self.network_device_memory = KnownDeviceMemory(
+            self.honeypot_path.parent / "network-known"
         )
         self.core_path = (
             Path(__file__).resolve().parent / "build" / "radar_core"
@@ -68,6 +104,12 @@ class LiveSOCDashboard:
         self.paused_log_dropped = 0
 
         self._build_interface()
+
+        if not self.network_device_memory.available:
+            self.log(
+                "Known-device memory unavailable.",
+                "WARNING",
+            )
 
         self.log(
             "Dashboard initialized successfully.",
@@ -264,6 +306,49 @@ class LiveSOCDashboard:
         )
         self.display_status.pack(anchor="w", padx=10)
 
+        # Network sensor controls
+        network_strip = tk.Frame(log_container, bg="#1e293b")
+        network_strip.pack(fill=tk.X, padx=8, pady=(3, 0))
+
+        self.network_enabled_var = tk.BooleanVar(
+            master=self.root, value=self.network_enabled
+        )
+
+        self.network_toggle = tk.Checkbutton(
+            network_strip,
+            text="NETWORK RADAR",
+            variable=self.network_enabled_var,
+            command=self.toggle_network_sensor,
+            bg="#1e293b",
+            fg="#38bdf8",
+            activebackground="#1e293b",
+            activeforeground="#38bdf8",
+            selectcolor="#0f172a",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.network_toggle.pack(side=tk.LEFT, padx=5)
+
+        self.network_status_label = tk.Label(
+            network_strip,
+            text="OFFLINE | N: -- | R: --",
+            bg="#1e293b",
+            fg="#94a3b8",
+            font=("Consolas", 9, "bold"),
+        )
+        self.network_status_label.pack(side=tk.LEFT, padx=5)
+
+        self.btn_radar_view = tk.Button(
+            network_strip,
+            text="RADAR VIEW",
+            command=self.toggle_radar_view,
+            bg="#155e75",
+            fg="#f8fafc",
+            relief=tk.FLAT,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.btn_radar_view.pack(side=tk.RIGHT, padx=5)
+
         activity_frame = tk.Frame(
             log_container, bg="#1e293b"
         )
@@ -316,6 +401,15 @@ class LiveSOCDashboard:
             expand=True,
             padx=8,
             pady=8
+        )
+
+        self.log_container = log_container
+        self.log_toolbar = log_toolbar
+        self.network_strip = network_strip
+        self.activity_frame = activity_frame
+        self.radar_visible = False
+        self.radar_panel = RadarPanel(
+            log_container, on_trust_action=self.handle_radar_trust_action
         )
 
         self.log_area.tag_config(
@@ -854,7 +948,8 @@ class LiveSOCDashboard:
             return
         for worker in (
             self.core_thread,
-            self.honeypot_thread
+            self.honeypot_thread,
+            getattr(self, 'network_thread', None)
         ):
             if worker is not None and worker.is_alive():
                 self.log(
@@ -912,6 +1007,19 @@ class LiveSOCDashboard:
         session_id = self.session_id
         self.stop_event.clear()
         self.honeypot_stop_event.clear()
+        if getattr(self, 'network_enabled', False):
+            self.network_stop_event.clear()
+            self.network_watchdog = SensorWatchdog(time.monotonic())
+            self.network_watchdog_timed_out = False
+            self.network_health_state = 'STARTING'
+            self.network_liveness_state = 'WAITING'
+            self.network_update = None
+            self.network_dropped_events = 0
+            self.network_device_trust = DeviceTrustRegistry()
+            self.network_device_intelligence = DeviceIntelligence(VendorLookup())
+            tracker = getattr(self, "network_radar_alerts", None)
+            if tracker is not None:
+                tracker.clear()
         self.risk_engine = RiskEngine()
         self.session_threat_level = "NO ALERTS"
         self.render_threat_status()
@@ -1014,6 +1122,7 @@ class LiveSOCDashboard:
 
         process = None
         sensor_thread = None
+        network_thread = None
 
         try:
             command = [str(self.core_path)]
@@ -1056,6 +1165,32 @@ class LiveSOCDashboard:
                 )
                 self.honeypot_thread.start()
                 sensor_thread = self.honeypot_thread
+
+            if (
+                getattr(self, "network_enabled", False)
+                and not self.stop_event.is_set()
+                and not self.network_stop_event.is_set()
+            ):
+                try:
+                    network_thread = threading.Thread(
+                        target=run_network_bridge,
+                        kwargs={"state_reader": read_neighbor_states},
+                        args=(
+                            self.network_stop_event,
+                            self.event_queue.put,
+                            session_id,
+                        ),
+                        daemon=True,
+                    )
+                    self.network_thread = network_thread
+                    network_thread.start()
+
+                except Exception:
+                    network_thread = None
+                    self.network_thread = None
+                    self.event_queue.put(
+                        (session_id, "network_error", "sensor_start_failed")
+                    )
 
             if process.stdout is not None:
                 for line in process.stdout:
@@ -1103,12 +1238,26 @@ class LiveSOCDashboard:
                     )
         finally:
             self.honeypot_stop_event.set()
+            network_stop = getattr(self, 'network_stop_event', None)
+            if network_stop is not None:
+                network_stop.set()
 
             if sensor_thread is not None:
                 sensor_thread.join(timeout=3)
 
                 if sensor_thread.is_alive():
                     message = "Python sensor shutdown timeout."
+
+                    if terminal_event[0] == "error":
+                        message = f"{terminal_event[1]}; {message}"
+
+                    terminal_event = ("error", message)
+
+            if network_thread is not None:
+                network_thread.join(timeout=3)
+
+                if network_thread.is_alive():
+                    message = "Network sensor shutdown timeout."
 
                     if terminal_event[0] == "error":
                         message = f"{terminal_event[1]}; {message}"
@@ -1388,6 +1537,440 @@ class LiveSOCDashboard:
                 "SUCCESS"
             )
 
+    def toggle_radar_view(self):
+        if self.radar_visible:
+            self.radar_panel.pack_forget()
+
+            self.log_toolbar.pack(
+                fill=tk.X, padx=10, pady=4,
+                before=self.network_strip,
+            )
+            self.display_status.pack(
+                anchor="w", padx=10,
+                before=self.network_strip,
+            )
+            self.activity_frame.pack(
+                fill=tk.X, padx=8, pady=(4, 0),
+            )
+
+            self.log_container.config(
+                text=" LIVE EVENT STREAM "
+            )
+
+            self.log_area.pack(
+                fill=tk.BOTH, expand=True,
+                padx=8, pady=8,
+            )
+            self.btn_radar_view.config(text="RADAR VIEW")
+        else:
+            self.log_toolbar.pack_forget()
+            self.display_status.pack_forget()
+            self.activity_frame.pack_forget()
+            self.log_area.pack_forget()
+
+            self.log_container.config(
+                text=" NETWORK RADAR "
+            )
+
+            self.radar_panel.pack(
+                fill=tk.BOTH, expand=True,
+                padx=8, pady=8,
+            )
+            self.btn_radar_view.config(text="EVENT LOG")
+
+        self.radar_visible = not self.radar_visible
+
+    def handle_radar_trust_action(self, action, node):
+        registry = getattr(self, "network_device_trust", None)
+        watchdog = self.network_watchdog
+        update = self.network_update
+
+        if (
+            not isinstance(node, RadarNode)
+            or action not in ("approve", "revoke", "remember", "forget")
+            or registry is None
+            or watchdog is None
+            or not self.network_enabled
+            or not self.is_running
+            or getattr(self, "closing", False)
+            or self.stop_event.is_set()
+            or self.network_stop_event.is_set()
+            or self.network_watchdog_timed_out
+            or self.network_liveness_state != "RESPONSIVE"
+            or self.network_health_state not in ("READY", "DEGRADED")
+            or update is None
+            or update.status != "READY"
+            or update.radar_view is None
+        ):
+            return False
+
+        now = time.monotonic()
+
+        if watchdog.expired(now) or not watchdog.has_heartbeat:
+            return False
+
+        key = (node.interface, node.ip)
+
+        if (
+            node.trust_revision is None
+            or registry.revision(*key) != node.trust_revision
+            or not any(
+                (item.interface, item.ip) == key
+                for item in update.radar_view.nodes
+            )
+        ):
+            return False
+
+        if action == "approve":
+            tracker = self.network_radar_alerts
+
+            if (
+                self.network_health_state != "READY"
+                or node.alert_level is not None
+                or key in tracker.active(now)
+                or registry.is_approved(*key)
+                or not registry.approve(*key)
+            ):
+                return False
+
+            self.log("Network device approved for this session.", "INFO")
+
+        elif action == "revoke":
+            if not registry.is_approved(*key):
+                return False
+
+            registry.revoke(*key)
+            self.log("Network device approval revoked.", "INFO")
+
+        else:
+            memory = getattr(
+                self, "network_device_memory", None
+            )
+
+            intelligence = getattr(
+                self, "network_device_intelligence", None
+            )
+
+            if (
+                memory is None
+                or not memory.available
+                or intelligence is None
+            ):
+                return False
+
+            identity = radar_node_identity(node)
+            profile = intelligence.profile(*key)
+
+            if (
+                identity is None
+                or profile.identity_state != "OBSERVED"
+                or profile.mac != identity.mac
+            ):
+                return False
+
+            if action == "remember":
+                if (
+                    self.network_health_state != "READY"
+                    or node.alert_level is not None
+                    or key in self.network_radar_alerts.active(now)
+                ):
+                    return False
+
+                changed = memory.remember(identity)
+                message = "Network device remembered locally."
+
+            else:
+                changed = memory.forget(identity)
+                message = "Network device forgotten."
+
+            if not memory.available:
+                self.log(
+                    "Known-device memory unavailable.",
+                    "WARNING",
+                )
+                self.render_network_status()
+                return False
+
+            if not changed:
+                if memory.last_change_busy:
+                    self.log(
+                        "Known-device memory busy. Please retry.",
+                        "INFO",
+                    )
+                self.render_network_status()
+                return False
+
+            self.log(message, "INFO")
+
+        self.render_network_status()
+        return True
+
+    def network_controls_locked(self):
+        return (
+            self.is_running
+            or getattr(self, "closing", False)
+            or any(
+                worker is not None and worker.is_alive()
+                for worker in (
+                    getattr(self, "core_thread", None),
+                    getattr(self, "honeypot_thread", None),
+                    getattr(self, "network_thread", None),
+                )
+            )
+        )
+
+    def toggle_network_sensor(self):
+        if self.network_controls_locked():
+            self.network_enabled_var.set(self.network_enabled)
+            return
+
+        self.network_enabled = bool(self.network_enabled_var.get())
+        self.network_update = None
+        self.render_network_status()
+
+    def render_network_status(self):
+        locked = self.network_controls_locked()
+        health = self.network_health_state
+        liveness = self.network_liveness_state
+        neighbors = routes = "--"
+
+        if not self.network_enabled:
+            health, liveness = "OFFLINE", "INACTIVE"
+
+        elif not self.is_running:
+            health, liveness = (
+                ("STOPPING", "INACTIVE") if locked
+                else ("ARMED", "INACTIVE")
+            )
+
+        elif self.stop_event.is_set():
+            health, liveness = "STOPPING", "INACTIVE"
+
+        elif self.network_watchdog_timed_out:
+            health = "NOT READY"
+
+        elif self.network_update is not None:
+            update = self.network_update
+            if update.status == "READY":
+                neighbors = update.neighbor_count
+                routes = update.route_count
+
+        colors = {
+            "READY": "#34d399",
+            "ARMED": "#38bdf8",
+            "STARTING": "#facc15",
+            "RETRY": "#facc15",
+            "STOPPING": "#facc15",
+            "DEGRADED": "#fb923c",
+            "NOT READY": "#f87171",
+            "ERROR": "#f87171",
+            "OFFLINE": "#94a3b8",
+        }
+
+        message = f"{health} | {liveness} | N: {neighbors} | R: {routes}"
+        state = tk.DISABLED if locked else tk.NORMAL
+        key = (message, state)
+
+        if getattr(self, "_network_render_key", None) != key:
+            self.network_status_label.config(
+                text=message,
+                fg=colors.get(health, "#94a3b8"),
+            )
+            self.network_toggle.config(state=state)
+            self._network_render_key = key
+
+        tracker = getattr(self, "network_radar_alerts", None)
+
+        if tracker is not None and (
+            health in ("OFFLINE", "ARMED", "STOPPING")
+            or getattr(self, "closing", False)
+        ):
+            tracker.clear()
+
+        panel = getattr(self, "radar_panel", None)
+
+        if panel is not None:
+            view = None
+            radar_status = health
+
+            if health in ("READY", "DEGRADED"):
+                if (
+                    liveness == "RESPONSIVE"
+                    and not getattr(self, "closing", False)
+                    and not self.network_stop_event.is_set()
+                    and self.network_update is not None
+                    and self.network_update.status == "READY"
+                ):
+                    view = self.network_update.radar_view
+
+                if view is None:
+                    radar_status = f"{health} / NO DATA"
+
+            if view is not None and tracker is not None:
+                alerts = tracker.active(time.monotonic())
+
+                if alerts:
+                    view = apply_radar_alerts(view, alerts)
+
+            registry = getattr(self, "network_device_trust", None)
+            if registry is not None:
+                if health in ("OFFLINE", "ARMED", "STOPPING") or getattr(self, "closing", False):
+                    registry.update(())
+                elif view is not None:
+                    view = apply_radar_trust(view, registry)
+
+            intelligence = getattr(self, "network_device_intelligence", None)
+
+            if intelligence is not None:
+                if health in ("OFFLINE", "ARMED", "STOPPING") or getattr(self, "closing", False):
+                    intelligence.clear()
+                elif view is not None:
+                    view = apply_device_intelligence(view, intelligence)
+
+            memory = getattr(
+                self, "network_device_memory", None
+            )
+
+            if view is not None and memory is not None:
+                view = apply_known_devices(view, memory)
+
+            panel.set_view(view, radar_status)
+            panel.advance_sweep()
+
+    def check_network_watchdog(self):
+        if (
+            not getattr(self, "network_enabled", False)
+            or not self.is_running
+            or self.stop_event.is_set()
+            or self.network_stop_event.is_set()
+            or self.network_watchdog is None
+        ):
+            self.network_liveness_state = "INACTIVE"
+            return
+
+        expired = self.network_watchdog.expired(time.monotonic())
+
+        if expired:
+            self.network_liveness_state = "UNRESPONSIVE"
+        elif self.network_watchdog.has_heartbeat:
+            self.network_liveness_state = "RESPONSIVE"
+        else:
+            self.network_liveness_state = "WAITING"
+
+        if expired and not self.network_watchdog_timed_out:
+            self.network_watchdog_timed_out = True
+            intelligence = getattr(self, "network_device_intelligence", None)
+            if intelligence is not None:
+                intelligence.clear()
+            registry = getattr(self, "network_device_trust", None)
+            if registry is not None:
+                registry.update(())
+            self.network_update = None
+            self.log(
+                "Network sensor heartbeat timeout.",
+                "WARNING",
+            )
+
+        elif not expired and self.network_watchdog_timed_out:
+            self.network_watchdog_timed_out = False
+            self.log(
+                "Network sensor heartbeat restored.",
+                "SUCCESS",
+            )
+
+    def handle_network_message(self, event_type, payload):
+        if (
+            not getattr(self, "network_enabled", False)
+            or not self.is_running
+            or getattr(self, "closing", False)
+            or self.stop_event.is_set()
+            or self.network_stop_event.is_set()
+        ):
+            return
+
+        registry = getattr(self, "network_device_trust", None)
+
+        intelligence = getattr(self, "network_device_intelligence", None)
+
+        if event_type == "network_error":
+            if intelligence is not None:
+                intelligence.clear()
+            if registry is not None:
+                registry.update(())
+            self.network_watchdog = None
+            self.network_watchdog_timed_out = False
+            self.network_health_state = "ERROR"
+            self.network_liveness_state = "INACTIVE"
+            self.network_update = None
+            self.log("Network sensor stopped unexpectedly.", "ERROR")
+            return
+
+        if self.network_watchdog is None:
+            return
+
+        if event_type == "network_heartbeat":
+            self.network_watchdog.observe(payload, time.monotonic())
+            return
+
+        if event_type != "network_result":
+            return
+
+        if not isinstance(payload, NetworkUpdate):
+            return
+
+        if payload.status not in ("READY", "RETRY", "ERROR"):
+            return
+
+        previous_state = self.network_health_state
+        self.network_update = payload
+        self.network_health_state = payload.status
+
+        if registry is not None:
+            registry.update(payload.trust_neighbors if payload.status == "READY" else ())
+
+        if intelligence is not None:
+            if payload.status == "READY" and payload.observed_at is not None:
+                try:
+                    intelligence.update(
+                        payload.trust_neighbors, payload.observed_at,
+                        dict(payload.reachability)
+                    )
+                except (TypeError, ValueError):
+                    intelligence.clear()
+            else:
+                intelligence.clear()
+
+        if payload.status != "READY":
+            if previous_state != payload.status:
+                self.log(
+                    f"Network sensor: {payload.status}",
+                    "WARNING",
+                )
+            return
+
+        if payload.dropped_events:
+            self.network_dropped_events += payload.dropped_events
+            self.log(
+                f"Network sensor dropped {payload.dropped_events} risk events.",
+                "WARNING",
+            )
+
+        if self.network_dropped_events:
+            self.network_health_state = "DEGRADED"
+
+        tracker = getattr(self, "network_radar_alerts", None)
+
+        for event in payload.risk_events:
+            if (
+                isinstance(event, dict)
+                and event.get("source") == "network_radar"
+                and normalize_event(event) is not None
+            ):
+                self.process_output(json.dumps(event))
+
+                if tracker is not None:
+                    tracker.observe((event,), time.monotonic())
+
     def process_queue(self):
         try:
             while True:
@@ -1417,8 +2000,23 @@ class LiveSOCDashboard:
                         )
 
 
+                if event_type in ("exit", "error") and hasattr(self, "network_watchdog"):
+                    self.network_watchdog = None
+                    self.network_watchdog_timed_out = False
+                    self.network_health_state = "OFFLINE"
+                    self.network_liveness_state = "INACTIVE"
+                    self.network_update = None
+
                 if event_type == "output":
                     self.process_output(payload)
+
+                elif event_type in (
+                    "network_result",
+                    "network_heartbeat",
+                    "network_error",
+                ):
+                    if getattr(self, "network_enabled", False):
+                        self.handle_network_message(event_type, payload)
 
                 elif event_type in (
                     "python_health",
@@ -1562,6 +2160,10 @@ class LiveSOCDashboard:
             pass
 
         self.check_python_watchdog()
+        if getattr(self, 'network_enabled', False):
+            self.check_network_watchdog()
+        if hasattr(self, 'network_status_label'):
+            self.render_network_status()
         self.update_session_timer()
         self.render_event_activity()
 
@@ -1575,6 +2177,9 @@ class LiveSOCDashboard:
     # --------------------------------------------------
 
     def stop_monitoring(self):
+        network_stop = getattr(self, "network_stop_event", None)
+        if network_stop is not None:
+            network_stop.set()
         self.honeypot_stop_event.set()
         if not self.is_running:
             return
@@ -1653,6 +2258,9 @@ class LiveSOCDashboard:
         self.shutdown_started_at = time.monotonic()
         self.shutdown_kill_target = None
         self.shutdown_timeout_reported = False
+        network_stop = getattr(self, "network_stop_event", None)
+        if network_stop is not None:
+            network_stop.set()
         self.honeypot_stop_event.set()
         self.stop_event.set()
 
@@ -1697,7 +2305,8 @@ class LiveSOCDashboard:
             worker is not None and worker.is_alive()
             for worker in (
                 self.core_thread,
-                self.honeypot_thread
+                self.honeypot_thread,
+                getattr(self, 'network_thread', None)
             )
         )
 

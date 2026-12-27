@@ -3,11 +3,12 @@
 from .url_analyzer import analyze_url
 from .jwt_analyzer import analyze_jwt
 from .email_analyzer import analyze_email_headers
+from .clickfix_analyzer import analyze_clickfix
 from .risk_assessment import assess_risk
 
 
 SUPPORTED_KINDS = frozenset({
-    "url", "jwt", "email"
+    "url", "jwt", "email", "clickfix"
 })
 
 
@@ -49,6 +50,9 @@ def analyze_threat(kind, raw_input, *, now=None):
             analysis = analyze_jwt(
                 raw_input, now=now
             )
+
+        elif kind == "clickfix":
+            analysis = analyze_clickfix(raw_input)
 
         else:
             analysis = analyze_email_headers(

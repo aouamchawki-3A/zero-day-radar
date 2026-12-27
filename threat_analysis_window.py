@@ -6,6 +6,10 @@ import time
 import tkinter as tk
 from tkinter import scrolledtext
 
+from python.threat_analysis.clickfix_analyzer import (
+    MAX_CLICKFIX_INPUT,
+)
+
 from python.threat_analysis.analysis_service import (
     analyze_threat,
     failed_analysis
@@ -27,7 +31,8 @@ class ThreatAnalysisWindow(tk.Toplevel):
     INPUT_LIMITS = {
         "url": 16384,
         "jwt": 16384,
-        "email": 65536
+        "email": 65536,
+        "clickfix": MAX_CLICKFIX_INPUT
     }
 
     def __init__(self, parent):
@@ -80,7 +85,8 @@ class ThreatAnalysisWindow(tk.Toplevel):
         for kind, label in (
             ("url", "URL"),
             ("email", "EMAIL HEADERS"),
-            ("jwt", "JWT")
+            ("jwt", "JWT"),
+            ("clickfix", "CLICKFIX")
         ):
             button = tk.Radiobutton(
                 modes,
