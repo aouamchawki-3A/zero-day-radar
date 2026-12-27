@@ -1,13 +1,13 @@
-# 🛡️ Zero-Day Radar v3.3.1
+# 🛡️ Zero-Day Radar v3.3.2
 
-![Tests](https://img.shields.io/badge/Tests-643_Passed-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-1174_Passed-brightgreen)
 ![C++](https://img.shields.io/badge/C%2B%2B-17-blue)
 ![Python](https://img.shields.io/badge/Python-3-blue)
 ![Linux](https://img.shields.io/badge/Platform-Linux-orange)
 > Status: Reliable Beta
 > Architecture: Hybrid C++17 & Python
 > Platform: Linux
-> Automated Tests: 643/643 Passed (617 Python + 26 C++)
+> Automated Tests: 1174/1174 Passed (1148 pytest + 26 C++)
 
 ## About the Project
 
@@ -46,6 +46,15 @@ indicators, and event correlation.
 - Descriptor-based entropy scanning.
 - File identity and metadata verification.
 - Defensive handling of filesystem race conditions.
+- Passive local Network Threat Radar.
+- Network device and gateway identity monitoring.
+- MAC changes and IP/MAC conflict detection.
+- Interactive radar visualization and device information.
+- Session-scoped device approval.
+- Persistent known-device memory with private storage.
+- Network sensor health and heartbeat monitoring.
+- Offline ClickFix threat analysis.
+- Gateway event prioritization under event overflow.
 
 ## System Architecture
 
@@ -56,9 +65,13 @@ B --> C["Python Normalizer"]
 C --> D["Python Risk Engine"]
 D --> E["SOC Dashboard"]
 F["Python Honeypot Sensor"] --> C
+K["Passive Network Sensor"] --> C
+K --> L["Network Radar"]
+L --> E
+M["Private Known-Device Memory"] --> L
 G["Sensor Watchdog"] --> E
 E --> H["Threat Analysis Window"]
-H --> I["Offline Email / URL / JWT Analysis"]
+H --> I["Offline Email / URL / JWT / ClickFix Analysis"]
 I --> J["Redacted Findings and Risk Explanation"]
 J --> H
 ```
@@ -151,13 +164,15 @@ Never store real credentials in decoy files.
 ## Offline Threat Analysis
 
 The SOC dashboard provides a dedicated offline analysis
-window for suspicious URLs, email headers and JWTs.
+window for suspicious URLs, email headers, JWTs
+and suspected ClickFix content.
 
 - URL structure and suspicious indicators.
 - Encoded and embedded destination analysis.
 - Email header and authentication-result inspection.
 - From and Reply-To consistency checks.
 - JWT structure and expiration analysis.
+- Static ClickFix and social-engineering indicators.
 - Sensitive input redaction.
 - Explainable risk findings and coverage information.
 
@@ -172,6 +187,47 @@ of compromise or guarantees of safety.
 
 Analysis results remain separate from the tested SOC
 event and logging channels.
+
+## Network Threat Radar
+
+Enable the optional network sensor in the SOC dashboard.
+
+The radar passively observes Linux neighbor and routing
+information without active network scanning.
+
+Capabilities include:
+
+- Observed devices and default gateways.
+- MAC identity changes and IP/MAC conflicts.
+- Gateway identity change alerts.
+- Interactive device information and reachability.
+- Session-scoped device approval and revocation.
+- Persistent known-device memory.
+- Network health and heartbeat monitoring.
+
+Known-device storage uses a private local directory
+with mode 0700 and identity files with mode 0600.
+
+Remembering a device does not approve or authenticate
+its identity. Storage failures are isolated from
+network monitoring.
+
+The network bridge forwards up to 64 risk events per
+poll. Gateway identity events receive priority when
+this limit is exceeded.
+
+Dropped events are reported and degrade sensor health.
+MAC addresses are excluded from network risk events.
+
+## ClickFix Threat Analysis
+
+Static analysis examines suspected ClickFix content
+for heuristic social-engineering and suspicious
+execution indicators without executing submitted
+commands.
+
+Findings are explainable indicators, not definitive
+verdicts of maliciousness or safety.
 
 ## Secure Logging
 
@@ -296,20 +352,22 @@ new pending enrollment lifecycle.
 Restoring a pending marker after a synchronization
 failure is a best-effort recovery operation.
 
-## V3.3.1 Supported Components
+## V3.3.2 Supported Components
 
-The validated V3.3.1 runtime includes:
+The validated V3.3.2 runtime includes:
 
 - src/radar_core.cpp (C++ detection engine).
 - dashboard.py (SOC dashboard).
 - Python monitoring and risk correlation.
-- Offline URL, Email and JWT analysis.
+- Offline URL, Email, JWT and ClickFix analysis.
+- Passive Network Threat Radar.
+- Device intelligence and known-device memory.
 
 Legacy source files are retained for historical
 and development purposes.
 
 Legacy applications, API interfaces and the optional
-ImGui frontend are outside the validated V3.3.1
+ImGui frontend are outside the validated V3.3.2
 runtime scope.
 
 Prebuilt radar_engine and radar_gui binaries are
@@ -319,11 +377,11 @@ Some legacy applications require radar_engine
 for their original C++ functionality.
 
 Use make core and dashboard.py for the supported
-V3.3.1 runtime.
+V3.3.2 runtime.
 
 The image docs/images/soc-dashboard.png shows
 an earlier dashboard design, not the complete
-V3.3.1 interface.
+V3.3.2 interface.
 
 ## Python Persistent Trust V2
 
@@ -373,16 +431,63 @@ git diff --check
 
 | Test suite | Passed |
 |------------|-------:|
-| Python / pytest | 617 |
+| Python / pytest | 1148 |
 | C++ EngineClient | 12 |
 | C++ Entropy Scanner | 14 |
-| **Total test cases** | **643** |
+| **Total test cases** | **1174** |
 
-Latest full verification: December 11, 2026.
+Latest automated verification: December 27, 2026.
 
-Python execution time: **69.84 seconds**.
+Python execution time: **97.39 seconds**.
 
-C++ tests and git diff --check also passed.
+C++ was rebuilt with C++17, -Wall, -Wextra,
+-Wpedantic and -Werror.
+
+All 1148 pytest cases passed using -W error.
+
+These results describe the tested development tree,
+not an independent security certification.
+
+### V3.3.2 Manual Runtime Verification
+
+December 27, 2026:
+
+- SOC dashboard startup and sensor readiness.
+- Passive network device and gateway visualization.
+- Interactive device information and radar animation.
+- ClickFix analysis while monitoring remained active.
+- Contextual Windows Run instruction detection.
+- Explainable ClickFix risk scoring.
+- Separation of manual analysis and live SOC events.
+- Clean monitoring shutdown.
+
+The runtime check also produced high-entropy alerts
+for encrypted browser session files. These illustrate
+the known limitations of heuristic entropy scoring.
+
+These checks do not establish the absence of
+vulnerabilities or guarantee complete threat detection.
+
+### V3.3.2 Clean Source Verification
+
+December 27, 2026:
+
+- Fresh C++ build with warnings treated as errors.
+- Local radar.conf excluded from the source copy.
+- Temporary source directory and isolated HOME.
+- TMPDIR assigned to the temporary test environment.
+- 1148 pytest cases passed in 103.56 seconds.
+- 26 C++ test cases passed.
+- Zero failed or skipped tests.
+- Total: 1174 successful test cases.
+
+The verification used the existing compiler and
+Python environment on the development machine.
+
+This confirms clean-source build and test compatibility,
+not independent security certification.
+
+### V3.3.1 Historical Runtime Verification
 
 A separate local runtime check confirmed secure log
 creation, mode 0600, correct ownership, recording of
@@ -440,6 +545,10 @@ with every Linux distribution.
 ## Current Limitations
 
 - Automatic quarantine is not implemented.
+- Passive network observations may be incomplete.
+- MAC and IP identities are not cryptographic authentication.
+- Network event overflow may cause dropped risk events.
+- ClickFix analysis may miss variants or produce false positives.
 - High entropy alone does not prove malicious activity.
 - Legitimate encrypted files, including browser session
   storage, may generate entropy alerts.
@@ -469,9 +578,7 @@ with every Linux distribution.
 - SQLite event storage.
 - Real-time security charts.
 - Behavioral anomaly detection.
-- Network Threat Radar (planned):
-  local device visibility, gateway identity changes
-  and evidence-based network threat indicators.
+- Further network sensor coverage and validation.
 - Security report generation.
 - Controlled file quarantine.
 
